@@ -1250,6 +1250,21 @@ namespace ScreenVeil
                     if (!Nat.IsWindow(h)) continue;
                     Nat.ShowWindow(h, Cfg.HideInsteadOfMinimize ? Nat.SW_SHOW : Nat.SW_RESTORE);
                 }
+
+                // 补一刀：个别窗口第一次没回来
+                if (!Cfg.HideInsteadOfMinimize && touchedRestoreList.Count > 0)
+                {
+                    Thread.Sleep(80);
+                    int back = 0;
+                    foreach (IntPtr h in touchedRestoreList)
+                    {
+                        if (!Nat.IsWindow(h)) continue;
+                        if (!Nat.IsIconic(h)) continue;
+                        Nat.ShowWindow(h, Nat.SW_RESTORE);
+                        if (!Nat.IsIconic(h)) back++;
+                    }
+                    if (back > 0) Log.Add("  补恢复 " + back + " 个窗口");
+                }
                 if (prevForeground != IntPtr.Zero && Nat.IsWindow(prevForeground))
                     Win.ForceForeground(prevForeground);
 
@@ -2635,6 +2650,30 @@ namespace ScreenVeil
             catch { }
         }
 
+        // 退出「只留桌面」状态：把窗口放回来、恢复媒体。返回恢复的窗口数（-1 = 本来就不在桌面模式）
+        int ExitDesktopMode()
+        {
+            if (!desktopMode) return -1;
+
+            int n = Desk.ShowAll(desktopMinimized, desktopUsedShell);
+            desktopUsedShell = false;
+            desktopMinimized.Clear();
+            desktopMode = false;
+
+            List<string> ids;
+            lock (desktopPausedMedia)
+            {
+                ids = new List<string>(desktopPausedMedia);
+                desktopPausedMedia.Clear();
+            }
+            if (ids.Count > 0)
+            {
+                ThreadPool.QueueUserWorkItem(delegate { try { MediaCtl.Resume(ids); } catch { } });
+            }
+
+            LogDesktop("退出桌面模式，恢复 " + n + " 个窗口");
+            return n;
+        }
         // 只留桌面：把所有窗口最小化（再按一次放回来）
         void DoDesktop()
         {
@@ -2679,8 +2718,7 @@ namespace ScreenVeil
                     }
                     else
                     {
-                        int n = Desk.ShowAll(desktopMinimized, desktopUsedShell);
-                        desktopUsedShell = false;
+                        int n = ExitDesktopMode();
 
                         List<string> ids;
                         lock (desktopPausedMedia)
@@ -2712,13 +2750,8 @@ namespace ScreenVeil
 
         void DoApply()
         {
-            // 从「只留桌面」状态切过来：忘掉之前那批最小化的窗口，避免之后重复恢复
-            if (desktopMode)
-            {
-                desktopMode = false;
-                desktopMinimized.Clear();
-                desktopPausedMedia.Clear();
-            }
+            // 从「只留桌面」状态切过来：先把窗口放回来，再切（否则目标窗口会以"最小化"状态被记住）
+            if (desktopMode) ExitDesktopMode();
 
             // 选择窗口还开着的话，让它让开，否则它会盖在切换结果上面
             try
@@ -2760,6 +2793,13 @@ namespace ScreenVeil
         {
             RunWork(delegate
             {
+                // 如果是「只留桌面」状态，还原键就直接退出它
+                int n = ExitDesktopMode();
+                if (n >= 0)
+                {
+                    Tip("已恢复 " + n + " 个窗口");
+                    return;
+                }
                 string msg = engine.Restore();
                 Tip(msg);
             });

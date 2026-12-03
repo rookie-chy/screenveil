@@ -26,7 +26,7 @@ everything else gets minimized. Another key puts every window back exactly where
 2. Pick an app for the left (primary) and right screen — the dropdown lists what's running right now.
 3. Hit **Save**.
 4. `Ctrl+Alt+M` — the chosen apps fill the screens, everything else minimizes.
-   `Ctrl+Alt+R` — everything goes back.
+   `Ctrl+Alt+R` — everything goes back. It also exits show-desktop mode, so one key always means "put everything back".
 
 The window can be closed: the app keeps living in the system tray (Windows 11 hides new tray icons under `^`).
 Double-click the exe again to bring the window back — it won't start a second copy.
