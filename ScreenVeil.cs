@@ -193,6 +193,15 @@ namespace ScreenVeil
         [DllImport("user32.dll")]
         public static extern bool DestroyIcon(IntPtr hIcon);
 
+        [DllImport("kernel32.dll")]
+        public static extern IntPtr GetCurrentProcess();
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        public static extern bool OpenProcessToken(IntPtr hProcess, uint access, out IntPtr hToken);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        public static extern bool GetTokenInformation(IntPtr hToken, int cls, IntPtr buf, int len, out int ret);
+
         // ── 鼠标侧键：低级鼠标钩子（只有在绑了鼠标键、或正在录制时才装） ──
 
         public const int WH_MOUSE_LL = 14;
@@ -1411,40 +1420,78 @@ namespace ScreenVeil
 
     internal static class Desk
     {
-        // 普通窗口自己最小化；高权限窗口（以管理员运行的程序）UIPI 不让动，
-        // 这时退回系统的 ToggleDesktop（Win+D 背后那个），它能跨权限。
+        public static string Note = "";
+
+        // 两遍最小化（有些程序被最小化后会立刻弹回来）。
+        // 仍然动不了的就是高权限窗口（UIPI 拦着），这时才交给 shell 的 ToggleDesktop。
         public static int HideAll(out List<IntPtr> hidden, out bool usedShell)
         {
             hidden = new List<IntPtr>();
             usedShell = false;
+            Note = "";
             int self = Process.GetCurrentProcess().Id;
 
-            foreach (WindowInfo w in Win.GetWindows())
+            for (int pass = 0; pass < 2; pass++)
             {
-                if (w.Pid == self) continue;
-                if (w.Iconic) continue;
-                Nat.ShowWindow(w.H, Nat.SW_MINIMIZE);
-                if (Nat.IsIconic(w.H)) hidden.Add(w.H);   // ShowWindow 的返回值是"之前是否可见"，不能当成功
+                foreach (WindowInfo w in Win.GetWindows())
+                {
+                    if (w.Pid == self || w.Iconic) continue;
+                    if (!IsRealWindow(w)) continue;
+
+                    Nat.ShowWindow(w.H, Nat.SW_MINIMIZE);
+                    if (Nat.IsIconic(w.H) && !hidden.Contains(w.H)) hidden.Add(w.H);   // ShowWindow 的返回值是"之前是否可见"，不能当成功
+                }
+                if (pass == 0) Thread.Sleep(120);
             }
 
-            if (StillVisible() > 0 && ToggleDesktop()) usedShell = true;
+            int left = StillVisible();
+            if (left > 0)
+            {
+                if (ToggleDesktopSta())
+                {
+                    usedShell = true;
+                    Thread.Sleep(140);
+                    Note = "还有 " + left + " 个高权限窗口，交给系统 -> 之后剩 " + StillVisible() + " 个";
+                }
+                else Note = "还有 " + left + " 个高权限窗口，系统兜底失败";
+            }
+            else Note = "全部由本程序最小化";
+
             return hidden.Count;
         }
 
         public static int ShowAll(List<IntPtr> hidden, bool usedShell)
         {
-            if (usedShell) ToggleDesktop();
+            if (usedShell) { ToggleDesktopSta(); Thread.Sleep(120); }
 
             int n = 0;
             if (hidden != null)
             {
-                foreach (IntPtr h in hidden)
+                for (int retry = 0; retry < 2; retry++)
                 {
-                    if (!Nat.IsWindow(h)) continue;
-                    if (Nat.IsIconic(h)) { Nat.ShowWindow(h, Nat.SW_RESTORE); n++; }
+                    foreach (IntPtr h in hidden)
+                    {
+                        if (!Nat.IsWindow(h)) continue;
+                        if (!Nat.IsIconic(h)) continue;
+                        Nat.ShowWindow(h, Nat.SW_RESTORE);
+                        if (!Nat.IsIconic(h)) n++;
+                    }
+                    if (retry == 0) Thread.Sleep(100);
                 }
             }
             return n;
+        }
+
+        // 只有"真正的应用窗口"才算数。设置 / OMEN / 输入法这些 UWP 宿主窗口永远报"可见"，
+        // 把它们算进去就会每次误判"还有窗口没最小化"，从而多触发一次系统兜底 —— 也就是要按两三次。
+        static bool IsRealWindow(WindowInfo w)
+        {
+            string c = w.ClassName == null ? "" : w.ClassName;
+            if (c == "ApplicationFrameWindow" || c == "Windows.UI.Core.CoreWindow" ||
+                c == "Progman" || c == "WorkerW" ||
+                c == "Shell_TrayWnd" || c == "Shell_SecondaryTrayWnd") return false;
+            if (w.Rect.Width < 120 || w.Rect.Height < 80) return false;
+            return true;
         }
 
         static int StillVisible()
@@ -1453,24 +1500,33 @@ namespace ScreenVeil
             int n = 0;
             foreach (WindowInfo w in Win.GetWindows())
             {
-                if (w.Pid == self) continue;
-                if (w.Iconic) continue;
+                if (w.Pid == self || w.Iconic) continue;
+                if (!IsRealWindow(w)) continue;
                 n++;
             }
             return n;
         }
 
-        public static bool ToggleDesktop()
+        public static bool ToggleDesktopSta()
         {
-            try
+            bool ok = false;
+            Thread t = new Thread(delegate()
             {
-                Type t = Type.GetTypeFromProgID("Shell.Application");
-                if (t == null) return false;
-                object sh = Activator.CreateInstance(t);
-                t.InvokeMember("ToggleDesktop", BindingFlags.InvokeMethod, null, sh, null);
-                return true;
-            }
-            catch { return false; }
+                try
+                {
+                    Type tp = Type.GetTypeFromProgID("Shell.Application");
+                    if (tp == null) return;
+                    object sh = Activator.CreateInstance(tp);
+                    tp.InvokeMember("ToggleDesktop", BindingFlags.InvokeMethod, null, sh, null);
+                    ok = true;
+                }
+                catch { }
+            });
+            t.SetApartmentState(ApartmentState.STA);
+            t.IsBackground = true;
+            t.Start();
+            t.Join(2500);
+            return ok;
         }
     }
     // ───────────────────────────── 媒体会话（暂停网页视频） ─────────────────────────────
@@ -2190,7 +2246,7 @@ namespace ScreenVeil
 
             string err = RegisterHotkeys();
             hotkeyError = err;
-            LogDesktop("启动注册: err=[" + err + "] mouse=" + mouseSwitchButton + "/" + mouseRestoreButton + "/" + mouseDesktopButton + " hook=" + mouseHook);
+            LogDesktop("启动注册: err=[" + err + "] mouse=" + mouseSwitchButton + "/" + mouseRestoreButton + "/" + mouseDesktopButton + " hook=" + mouseHook + " 权限=" + ElevationInfo());
             string tip = string.IsNullOrEmpty(err) ? "已就绪：" + cfg.HotKey + " 切换" : err;
             Tip(tip);
 
@@ -2539,6 +2595,36 @@ namespace ScreenVeil
             else if (id == HK_DESKTOP) DoDesktop();
         }
 
+        static string ElevationInfo()
+        {
+            try
+            {
+                IntPtr tok;
+                if (!Nat.OpenProcessToken(Nat.GetCurrentProcess(), 0x0008, out tok)) return "?";
+                try
+                {
+                    int elev = -1, ret;
+                    IntPtr b1 = Marshal.AllocHGlobal(8);
+                    IntPtr b2 = Marshal.AllocHGlobal(64);
+                    try
+                    {
+                        if (Nat.GetTokenInformation(tok, 20, b1, 4, out ret)) elev = Marshal.ReadInt32(b1);
+                        string il = "?";
+                        if (Nat.GetTokenInformation(tok, 25, b2, 64, out ret))
+                        {
+                            IntPtr sid = Marshal.ReadIntPtr(b2);
+                            byte cnt = Marshal.ReadByte(sid, 1);
+                            int sub = (int)Marshal.ReadInt32(sid, 8 + (cnt - 1) * 4);
+                            il = sub == 0x1000 ? "Low" : sub == 0x2000 ? "Medium" : sub == 0x3000 ? "High" : "0x" + sub.ToString("X");
+                        }
+                        return "elevated=" + (elev == 1) + " IL=" + il;
+                    }
+                    finally { Marshal.FreeHGlobal(b1); Marshal.FreeHGlobal(b2); }
+                }
+                finally { Nat.CloseHandle(tok); }
+            }
+            catch { return "读取失败"; }
+        }
         static void LogDesktop(string msg)
         {
             try
@@ -2566,11 +2652,18 @@ namespace ScreenVeil
                         foreach (IntPtr h in hidden) desktopMinimized.Add(h);
                         desktopUsedShell = usedShell;
 
+                        if (count == 0 && !usedShell)
+                        {
+                            Tip("屏幕已经是空的了");
+                            LogDesktop("没有可隐藏的窗口，不进桌面模式");
+                            return;
+                        }
+
                         desktopMode = true;
                         Tip(usedShell
                             ? "已只留桌面（" + count + " 个窗口，剩下的交给系统）"
                             : "已最小化 " + count + " 个窗口");
-                        LogDesktop("最小化了 " + count + " 个窗口，用了系统兜底=" + usedShell);
+                        LogDesktop("最小化了 " + count + " 个窗口，兜底=" + usedShell + "；" + Desk.Note);
 
                         // 暂停媒体放到后台做，别让这个键按下去有延迟
                         lock (desktopPausedMedia) desktopPausedMedia.Clear();
@@ -2876,7 +2969,40 @@ namespace ScreenVeil
             return Path.Combine(dir, "ScreenVeil.lnk");
         }
 
-        public static bool Enabled { get { return File.Exists(Lnk()); } }
+        public const string TaskName = "ScreenVeil";
+        static DateTime taskChecked = DateTime.MinValue;
+        static bool taskExists;
+
+        // 用计划任务以管理员权限自启时，启动文件夹里那个快捷方式就该删掉，
+        // 否则会先起一个普通权限副本（抢到互斥体），提权就白配了。
+        public static bool TaskExists()
+        {
+            if ((DateTime.UtcNow - taskChecked).TotalSeconds < 5) return taskExists;
+
+            bool found = false;
+            try
+            {
+                var psi = new ProcessStartInfo("schtasks.exe", "/query /tn \"" + TaskName + "\"");
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+                using (Process p = Process.Start(psi))
+                {
+                    p.StandardOutput.ReadToEnd();
+                    p.StandardError.ReadToEnd();
+                    p.WaitForExit(4000);
+                    found = p.ExitCode == 0;
+                }
+            }
+            catch { }
+
+            taskExists = found;
+            taskChecked = DateTime.UtcNow;
+            return found;
+        }
+
+        public static bool Enabled { get { return File.Exists(Lnk()) || TaskExists(); } }
 
         public static bool Set(bool on)
         {
@@ -2885,8 +3011,26 @@ namespace ScreenVeil
                 if (!on)
                 {
                     if (File.Exists(Lnk())) File.Delete(Lnk());
-                    return true;
+                    if (TaskExists())
+                    {
+                        var psi = new ProcessStartInfo("schtasks.exe", "/delete /tn \"" + TaskName + "\" /f");
+                        psi.UseShellExecute = false;
+                        psi.CreateNoWindow = true;
+                        psi.RedirectStandardOutput = true;
+                        psi.RedirectStandardError = true;
+                        using (Process p = Process.Start(psi))
+                        {
+                            p.StandardOutput.ReadToEnd();
+                            p.StandardError.ReadToEnd();
+                            p.WaitForExit(6000);
+                        }
+                        taskChecked = DateTime.MinValue;
+                    }
+                    return !TaskExists();
                 }
+
+                // 已经是计划任务在管了，不要再建快捷方式
+                if (TaskExists()) return true;
 
                 Type t = Type.GetTypeFromProgID("WScript.Shell");
                 if (t == null) return false;
