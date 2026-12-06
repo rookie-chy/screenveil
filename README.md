@@ -68,6 +68,7 @@ There are three buttons:
 | `span` | `true` = stretch this window across all monitors |
 | `toggleOnRepeat` | `true` = the switch key toggles back instead of re-applying |
 | `minimizeOthers` | Minimize everything that isn't a target |
+| `ignoreIn` | Process names where the hotkeys do nothing at all (games). Mouse side buttons are then passed through to the game |
 | `neverMinimize` | Process names that should survive the switch |
 | `hideInsteadOfMinimize` | Hide instead of minimize (invisible even in the taskbar) |
 | `desktopHotkey` | Optional key that minimizes every window and shows only the desktop (press again to restore) |

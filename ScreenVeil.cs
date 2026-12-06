@@ -289,6 +289,7 @@ namespace ScreenVeil
         public bool ResumeMediaOnRestore = true;
         public bool ShowTips = true;
         public List<string> NeverMinimize = new List<string>();
+        public List<string> IgnoreIn = new List<string>();   // 这些进程在前台时，热键不触发（游戏）
         public List<Target> Targets = new List<Target>();
         public string Path = "";
         public string LoadError = "";
@@ -327,6 +328,7 @@ namespace ScreenVeil
   ""pauseMediaOnSwitch"": true,
   ""resumeMediaOnRestore"": true,
   ""showTips"": true,
+  ""ignoreIn"": [],
   ""neverMinimize"": [],
   ""targets"": []
 }";
@@ -418,6 +420,17 @@ namespace ScreenVeil
             cfg.PauseMediaOnSwitch = GetBool(d, "pauseMediaOnSwitch", cfg.PauseMediaOnSwitch);
             cfg.ResumeMediaOnRestore = GetBool(d, "resumeMediaOnRestore", cfg.ResumeMediaOnRestore);
             cfg.ShowTips = GetBool(d, "showTips", cfg.ShowTips);
+
+            var ignore = GetArr(d, "ignoreIn");
+            if (ignore != null)
+            {
+                cfg.IgnoreIn.Clear();
+                foreach (var o in ignore)
+                {
+                    string s = Convert.ToString(o);
+                    if (!string.IsNullOrEmpty(s)) cfg.IgnoreIn.Add(s);
+                }
+            }
 
             var never = GetArr(d, "neverMinimize");
             if (never != null)
@@ -2515,6 +2528,9 @@ namespace ScreenVeil
                         if (picker != null && !picker.IsDisposed && picker.TryRecordMouse(btn))
                             return (IntPtr)1;
 
+                        // 游戏里别接管，把侧键原样交给游戏
+                        if (IgnoredForeground()) return Nat.CallNextHookEx(mouseHook, nCode, wParam, lParam);
+
                         // 已经绑定：触发，并吞掉（不然浏览器会执行后退/前进）
                         if (btn == mouseSwitchButton) { DoToggle(); return (IntPtr)1; }
                         if (btn == mouseRestoreButton) { DoRestore(); return (IntPtr)1; }
@@ -2605,6 +2621,7 @@ namespace ScreenVeil
         void OnHotkey(int id)
         {
             LogDesktop("OnHotkey id=" + id);
+            if (IgnoredForeground()) { LogDesktop("前台是排除名单里的程序，忽略"); return; }
             if (id == HK_TOGGLE) DoToggle();
             else if (id == HK_RESTORE) DoRestore();
             else if (id == HK_DESKTOP) DoDesktop();
@@ -2673,6 +2690,33 @@ namespace ScreenVeil
 
             LogDesktop("退出桌面模式，恢复 " + n + " 个窗口");
             return n;
+        }
+        // 前台是不是"排除名单"里的程序（游戏）。是的话热键不接管，鼠标侧键也放行给游戏。
+        bool IgnoredForeground()
+        {
+            try
+            {
+                if (cfg == null || cfg.IgnoreIn.Count == 0) return false;
+
+                IntPtr fg = Nat.GetForegroundWindow();
+                if (fg == IntPtr.Zero) return false;
+
+                uint pid;
+                Nat.GetWindowThreadProcessId(fg, out pid);
+                string name = Win.ResolveName((int)pid);
+                if (string.IsNullOrEmpty(name)) return false;
+
+                foreach (string s in cfg.IgnoreIn)
+                {
+                    string w = (s == null ? "" : s.Trim());
+                    if (w.Length == 0) continue;
+                    if (w.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                        w = w.Substring(0, w.Length - 4);
+                    if (string.Equals(w, name, StringComparison.OrdinalIgnoreCase)) return true;
+                }
+            }
+            catch { }
+            return false;
         }
         // 只留桌面：把所有窗口最小化（再按一次放回来）
         void DoDesktop()
